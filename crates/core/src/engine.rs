@@ -7,7 +7,7 @@ use crate::diff::{
 };
 use crate::report::{DegradedFile, GateReport, Verdict};
 use crate::shortcuts::{
-    Finding, Language, ShortcutError, detect_language, scan_shortcuts_with_masks,
+    Finding, Language, ShortcutError, build_ignore_set, detect_language, scan_shortcuts_with_masks,
 };
 use crate::state::{GateState, RoundRecord, StateError};
 use crate::triage::{Scope, TriageError, triage_files};
@@ -199,9 +199,20 @@ fn collect_findings(
     let mut masks_by_file: std::collections::HashMap<String, (Vec<String>, Vec<String>)> =
         std::collections::HashMap::new();
 
+    let ignore_set = if cfg.enabled {
+        build_ignore_set(cfg)?
+    } else {
+        globset::GlobSet::empty()
+    };
+
     for file in files {
         let lang = detect_language(&file.path);
         if file.status == FileStatus::Deleted || lang == Language::Other {
+            continue;
+        }
+        // The line rules already skip `ignore_paths`. Applied to AST rules for PHP only, so
+        // results for the other languages stay unchanged.
+        if lang == Language::Php && ignore_set.is_match(&file.path) {
             continue;
         }
         let mut mark_degraded = |reason: String| {
@@ -365,6 +376,45 @@ index 333..444 100644
         )?;
         assert_eq!(r3.verdict, Verdict::HumanHandoff);
         assert_eq!(r3.round, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn php_ast_rules_honor_ignore_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut diff = String::new();
+        for dir in ["api", "legacy"] {
+            std::fs::create_dir(tmp.path().join(dir))?;
+            // `@` is an AST-only rule; the second file also has a syntax error (degraded).
+            for (name, source) in [
+                ("a.php", "<?php\n@unlink($f);\n"),
+                ("b.php", "<?php\nfunction b( {\n"),
+            ] {
+                std::fs::write(tmp.path().join(dir).join(name), source)?;
+                let added: String = source.lines().map(|l| format!("+{l}\n")).collect();
+                diff.push_str(&format!(
+                    "diff --git a/{dir}/{name} b/{dir}/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{dir}/{name}\n@@ -0,0 +1,2 @@\n{added}"
+                ));
+            }
+        }
+        let diff_file = tmp.path().join("pr.diff");
+        std::fs::write(&diff_file, diff)?;
+        let mut config = Config::default();
+        config.shortcuts.ignore_paths = vec!["legacy/**".to_string()];
+
+        let report = evaluate(
+            tmp.path(),
+            &config,
+            &EvaluateOptions {
+                diff_file: Some(diff_file),
+                ..EvaluateOptions::default()
+            },
+        )?;
+        let found: Vec<&str> = report.findings.iter().map(|f| f.path.as_str()).collect();
+        let degraded: Vec<&str> = report.degraded.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(found, ["api/a.php"]);
+        assert_eq!(degraded, ["api/b.php"]);
+        assert_eq!(report.files.len(), 4);
         Ok(())
     }
 }

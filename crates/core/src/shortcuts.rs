@@ -98,6 +98,23 @@ pub fn scan_shortcuts(
     scan_shortcuts_with_masks(files, cfg, |_, _| None)
 }
 
+pub(crate) fn build_ignore_set(cfg: &ShortcutsConfig) -> Result<GlobSet, ShortcutError> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in &cfg.ignore_paths {
+        let glob = Glob::new(pattern).map_err(|source| ShortcutError::InvalidGlob {
+            pattern: pattern.clone(),
+            source,
+        })?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|source| ShortcutError::InvalidGlob {
+            pattern: "<combined>".to_string(),
+            source,
+        })
+}
+
 pub fn scan_shortcuts_with_masks<'a, F>(
     files: &'a [FileDiff],
     cfg: &ShortcutsConfig,
@@ -110,20 +127,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut builder = GlobSetBuilder::new();
-    for pattern in &cfg.ignore_paths {
-        let glob = Glob::new(pattern).map_err(|source| ShortcutError::InvalidGlob {
-            pattern: pattern.clone(),
-            source,
-        })?;
-        builder.add(glob);
-    }
-    let ignore_set: GlobSet = builder
-        .build()
-        .map_err(|source| ShortcutError::InvalidGlob {
-            pattern: "<combined>".to_string(),
-            source,
-        })?;
+    let ignore_set = build_ignore_set(cfg)?;
 
     let mut findings = Vec::new();
 
