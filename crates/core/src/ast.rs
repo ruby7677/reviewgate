@@ -1,4 +1,5 @@
 use crate::config::ShortcutsConfig;
+use crate::php;
 use crate::shortcuts::{Finding, Language, Severity, detect_language, is_allowed_with_reason};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
@@ -134,6 +135,17 @@ pub fn inspect_source(
             cfg,
             &mut findings,
         );
+        if lang == Language::Php {
+            collect_php_findings(
+                path,
+                after_tree.root_node(),
+                after_source,
+                &code_only_str,
+                added_lines,
+                cfg,
+                &mut findings,
+            );
+        }
     }
 
     Some(AstInspection {
@@ -158,6 +170,39 @@ pub fn analyze_source(
         .unwrap_or_default()
 }
 
+fn collect_php_findings(
+    path: &str,
+    root: Node<'_>,
+    source: &str,
+    code_only: &str,
+    added_lines: &BTreeSet<usize>,
+    cfg: &ShortcutsConfig,
+    findings: &mut Vec<Finding>,
+) {
+    let source_lines: Vec<&str> = source.lines().collect();
+    for hit in php::collect_hits(root, path, source.as_bytes(), code_only) {
+        let idx = hit.line.saturating_sub(1);
+        let current_line = source_lines.get(idx).copied().unwrap_or("");
+        let prev_line = idx
+            .checked_sub(1)
+            .and_then(|i| source_lines.get(i).copied());
+        if cfg.ignore_rules.iter().any(|r| r == hit.rule_id)
+            || !(added_lines.is_empty() || added_lines.contains(&hit.line))
+            || is_allowed_with_reason(Language::Php, hit.rule_id, current_line, prev_line)
+        {
+            continue;
+        }
+        findings.push(Finding {
+            rule_id: hit.rule_id.to_string(),
+            severity: hit.severity,
+            path: path.to_string(),
+            line: hit.line,
+            snippet: current_line.trim().chars().take(120).collect(),
+            message: hit.message.to_string(),
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_ast_findings(
     lang: Language,
@@ -176,6 +221,10 @@ fn collect_ast_findings(
     if !is_ignored("err/swallowed") {
         let mut catch_nodes = Vec::new();
         collect_empty_catches(after_root, lang, after_source.as_bytes(), &mut catch_nodes);
+        if lang == Language::Php {
+            let in_test = php::is_test_path(path);
+            catch_nodes.retain(|n| php::is_swallowing_catch(*n, after_source.as_bytes(), in_test));
+        }
 
         for node in catch_nodes {
             let start_line = node.start_position().row + 1;
@@ -204,7 +253,12 @@ fn collect_ast_findings(
                 path: path.to_string(),
                 line: start_line,
                 snippet,
-                message: "Empty or comment-only catch/except block swallows errors".to_string(),
+                message: if lang == Language::Php {
+                    "Catch block is empty or only returns false/null without logging"
+                } else {
+                    "Empty or comment-only catch/except block swallows errors"
+                }
+                .to_string(),
             });
         }
     }
@@ -246,6 +300,7 @@ fn collect_ast_findings(
 
     // 3. Before vs. After assertion count regression (per-function first, file-level fallback)
     if !is_ignored("test/assertion-removed")
+        && (lang != Language::Php || php::is_test_path(path))
         && let Some((before_src, before_tree)) = before
     {
         let before_stats =
@@ -415,7 +470,13 @@ fn collect_empty_catches<'a>(node: Node<'a>, lang: Language, src: &[u8], out: &m
                 out.push(node);
             }
         }
-        Language::Rust | Language::Php | Language::Other => {}
+        // Every catch is a candidate; `php::is_swallowing_catch` decides, as it needs the path.
+        Language::Php => {
+            if kind == "catch_clause" {
+                out.push(node);
+            }
+        }
+        Language::Rust | Language::Other => {}
     }
 
     let mut cursor = node.walk();
@@ -500,6 +561,10 @@ fn enclosing_fn_name(node: Node<'_>, lang: Language, src: &[u8]) -> Option<Strin
     let kind = node.kind();
     match lang {
         Language::Rust if kind == "function_item" => node
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(src).ok())
+            .map(str::to_string),
+        Language::Php if matches!(kind, "function_definition" | "method_declaration") => node
             .child_by_field_name("name")
             .and_then(|n| n.utf8_text(src).ok())
             .map(str::to_string),
@@ -631,7 +696,8 @@ fn is_assertion_node(node: Node<'_>, lang: Language, src: &[u8]) -> bool {
                 false
             }
         }
-        Language::Php | Language::Other => false,
+        Language::Php => php::is_assertion(node, src),
+        Language::Other => false,
     }
 }
 

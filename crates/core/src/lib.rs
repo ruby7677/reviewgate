@@ -3,6 +3,7 @@ pub mod ast;
 pub mod config;
 pub mod diff;
 pub mod engine;
+mod php;
 pub mod report;
 pub mod shortcuts;
 pub mod state;
