@@ -196,3 +196,55 @@ fn staged_mode_inspects_git_index_blob_not_unstaged_worktree()
 
     Ok(())
 }
+
+#[test]
+fn degraded_php_is_reported_in_every_format_without_blocking()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::tempdir()?;
+    let deep = format!("$a = {}1{};", "(".repeat(100_000), ")".repeat(100_000));
+    std::fs::write(tmp.path().join("deep.php"), format!("<?php\n{deep}\n"))?;
+    std::fs::write(tmp.path().join("ok.php"), "<?php\n$a = 1;\n")?;
+    let diff_path = tmp.path().join("change.diff");
+    std::fs::write(
+        &diff_path,
+        "\
+diff --git a/deep.php b/deep.php
+new file mode 100644
+--- /dev/null
++++ b/deep.php
+@@ -0,0 +1,1 @@
++<?php
+diff --git a/ok.php b/ok.php
+new file mode 100644
+--- /dev/null
++++ b/ok.php
+@@ -0,0 +1,1 @@
++<?php
+",
+    )?;
+
+    for (format, marker) in [
+        ("terminal", "[DEGR] deep.php"),
+        ("markdown", "#### Degraded inspection"),
+        ("json", "\"degraded\""),
+        ("agent", "DEGRADED ("),
+    ] {
+        let mut cmd = Command::cargo_bin("reviewgate")?;
+        cmd.args([
+            "--repo",
+            tmp.path().to_str().unwrap_or("."),
+            "check",
+            "--diff-file",
+            diff_path.to_str().unwrap_or("."),
+            "--dry-run",
+            "--strict",
+            "--format",
+            format,
+        ]);
+        cmd.assert()
+            .success()
+            .stdout(predicate::str::contains(marker))
+            .stdout(predicate::str::contains("AST unavailable").count(1));
+    }
+    Ok(())
+}

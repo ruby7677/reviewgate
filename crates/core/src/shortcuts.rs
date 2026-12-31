@@ -37,6 +37,7 @@ pub enum Language {
     TypeScript,
     Python,
     Rust,
+    Php,
     Other,
 }
 
@@ -58,6 +59,8 @@ pub fn detect_language(path: &str) -> Language {
         Language::Python
     } else if lower.ends_with(".rs") {
         Language::Rust
+    } else if lower.ends_with(".php") {
+        Language::Php
     } else {
         Language::Other
     }
@@ -237,7 +240,7 @@ fn is_skipped_test(lang: Language, t: &str) -> bool {
                 || t.contains("pytest.skip(")
         }
         Language::Rust => t.contains("#[ignore"),
-        Language::Other => false,
+        Language::Php | Language::Other => false,
     }
 }
 
@@ -253,7 +256,7 @@ fn is_lint_suppression(lang: Language, t: &str) -> bool {
         }
         Language::Python => t.contains("# noqa") || t.contains("# type: ignore"),
         Language::Rust => t.contains("#[allow(") || t.contains("#![allow("),
-        Language::Other => false,
+        Language::Php | Language::Other => false,
     }
 }
 
@@ -265,7 +268,7 @@ fn is_type_escape(lang: Language, t: &str) -> bool {
         Language::Swift => t.contains(" as! ") || t.contains("try! "),
         Language::Kotlin => t.contains("!!"),
         Language::TypeScript => t.contains(" as any") || t.contains(": any"),
-        Language::Python | Language::Rust | Language::Other => false,
+        Language::Python | Language::Rust | Language::Php | Language::Other => false,
     }
 }
 
@@ -293,7 +296,7 @@ fn is_swallowed_error(lang: Language, t: &str, prev: Option<&str>) -> bool {
             false
         }
         Language::Rust => false,
-        Language::Other => false,
+        Language::Php | Language::Other => false,
     }
 }
 
@@ -310,7 +313,7 @@ fn is_stub_added(lang: Language, t: &str) -> bool {
         }
         Language::Python => t.contains("raise NotImplementedError"),
         Language::Rust => t.contains("todo!(") || t.contains("unimplemented!("),
-        Language::Other => false,
+        Language::Php | Language::Other => false,
     }
 }
 
@@ -319,6 +322,13 @@ fn is_comment(lang: Language, t: &str) -> bool {
         Language::Python => t.starts_with('#'),
         Language::Swift | Language::Kotlin | Language::TypeScript | Language::Rust => {
             t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')
+        }
+        // `#[` opens a PHP 8 attribute, not a comment.
+        Language::Php => {
+            t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || (t.starts_with('#') && !t.starts_with("#["))
         }
         Language::Other => false,
     }
@@ -449,5 +459,15 @@ mod tests {
         assert_eq!(findings[0].line, 2);
         assert_eq!(findings[1].line, 5);
         Ok(())
+    }
+
+    #[test]
+    fn detects_php_files_and_distinguishes_comments_from_attributes() {
+        assert_eq!(detect_language("api/order.php"), Language::Php);
+        assert_eq!(detect_language("API/ORDER.PHP"), Language::Php);
+        assert_eq!(detect_language("api/order.phpt"), Language::Other);
+        assert!(is_comment(Language::Php, "# note"));
+        assert!(is_comment(Language::Php, "// note"));
+        assert!(!is_comment(Language::Php, "#[Group('slow')]"));
     }
 }

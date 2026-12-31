@@ -5,7 +5,7 @@ use crate::diff::{
     DiffError, FileDiff, FileStatus, parse_unified_diff, read_diff_file, read_git_diff,
     read_git_show,
 };
-use crate::report::{GateReport, Verdict};
+use crate::report::{DegradedFile, GateReport, Verdict};
 use crate::shortcuts::{
     Finding, Language, ShortcutError, detect_language, scan_shortcuts_with_masks,
 };
@@ -67,6 +67,7 @@ pub fn evaluate(
             findings: Vec::new(),
             adapters,
             check_results: Vec::new(),
+            degraded: Vec::new(),
         });
     }
 
@@ -86,6 +87,7 @@ pub fn evaluate(
             findings: Vec::new(),
             adapters,
             check_results: Vec::new(),
+            degraded: Vec::new(),
         });
     }
 
@@ -95,7 +97,7 @@ pub fn evaluate(
     }
 
     let files = triage_files(&diff.files, &scope_cfg, &config.risk)?;
-    let findings = collect_findings(
+    let (findings, degraded) = collect_findings(
         repo_root,
         &diff.files,
         base_ref,
@@ -180,6 +182,7 @@ pub fn evaluate(
         findings,
         adapters,
         check_results,
+        degraded,
     })
 }
 
@@ -190,15 +193,25 @@ fn collect_findings(
     staged: bool,
     from_diff_file: bool,
     cfg: &crate::config::ShortcutsConfig,
-) -> Result<Vec<Finding>, ShortcutError> {
+) -> Result<(Vec<Finding>, Vec<DegradedFile>), ShortcutError> {
     let mut ast_findings = Vec::new();
+    let mut degraded = Vec::new();
     let mut masks_by_file: std::collections::HashMap<String, (Vec<String>, Vec<String>)> =
         std::collections::HashMap::new();
 
     for file in files {
-        if file.status == FileStatus::Deleted || detect_language(&file.path) == Language::Other {
+        let lang = detect_language(&file.path);
+        if file.status == FileStatus::Deleted || lang == Language::Other {
             continue;
         }
+        let mut mark_degraded = |reason: String| {
+            if cfg.enabled && lang == Language::Php {
+                degraded.push(DegradedFile {
+                    path: file.path.clone(),
+                    reason,
+                });
+            }
+        };
         let after_source = if staged && !from_diff_file {
             read_git_show(repo_root, ":0", &file.path)
                 .or_else(|| std::fs::read_to_string(repo_root.join(&file.path)).ok())
@@ -206,6 +219,7 @@ fn collect_findings(
             std::fs::read_to_string(repo_root.join(&file.path)).ok()
         };
         let Some(after_source) = after_source else {
+            mark_degraded("source not readable as UTF-8 text; line rules only".to_string());
             continue;
         };
 
@@ -233,6 +247,14 @@ fn collect_findings(
                 ),
             );
             ast_findings.extend(inspection.findings);
+            if let Some(reason) = inspection.degraded {
+                mark_degraded(reason);
+            }
+        } else {
+            mark_degraded(format!(
+                "AST unavailable (nesting over {} levels or parser failure); line rules only",
+                ast::MAX_PHP_AST_DEPTH
+            ));
         }
     }
 
@@ -250,7 +272,7 @@ fn collect_findings(
     findings.retain(|f| seen.insert((f.path.clone(), f.line, f.rule_id.clone())));
     findings.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
 
-    Ok(findings)
+    Ok((findings, degraded))
 }
 
 fn short_hash(hash: &str) -> &str {

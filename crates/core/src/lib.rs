@@ -11,7 +11,7 @@ pub mod triage;
 pub use config::Config;
 pub use diff::{AddedLine, DiffSummary, FileDiff, FileStatus};
 pub use engine::{EvaluateOptions, GateError, evaluate};
-pub use report::{CheckResult, GateReport, Verdict};
+pub use report::{CheckResult, DegradedFile, GateReport, Verdict};
 pub use shortcuts::{Finding, Severity};
 pub use state::{GateState, RoundRecord};
 pub use triage::{Risk, Scope, TriagedFile};
