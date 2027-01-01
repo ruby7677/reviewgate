@@ -8,6 +8,28 @@
 
 ---
 
+## 關於這個 fork
+
+這裡是 [ruby7677/reviewgate](https://github.com/ruby7677/reviewgate)，fork 自 [CypressKuo/reviewgate](https://github.com/CypressKuo/reviewgate)，加上了 PHP 支援。原有五種語言的捷徑規則沒有改動。採用 [MIT](LICENSE) 授權。
+
+**要使用 PHP 支援，請從原始碼編譯**（`cargo install --path crates/cli`）。下文提到的預編譯封裝與 GitHub Action 來自上游專案，不含 PHP 支援。
+
+**PHP 規則（`.php`）**
+
+- `test/skipped`：`markTestSkipped(`、`markTestIncomplete(`，以及常被排除的 `@group` / `#[Group]` 名稱（`skip`、`slow`、`flaky` 等）
+- `test/assertion-removed`：只看測試檔，計算名稱類似 `assert*` / `check*` / `verify*` / `expect*` 的呼叫，以及自寫的 `if (...) throw`、`exit(1)` 失敗判斷
+- `lint/suppression`：`@` 運算子、`phpcs:ignore`、`phpcs:disable`、`phpstan-ignore`、`@psalm-suppress`
+- `err/swallowed`：空的、只有註解，或只回傳 `false` / `null` 的 `catch` 區塊
+- `stub/unimplemented`：只拋出「not implemented」的函式、任何位置殘留的 `die`，以及函式內的 `exit`（測試檔、`tools/` 與有檢查 `PHP_SAPI` 的檔案除外）
+- `debug/leftover`：`var_dump(`、`print_r(`（回傳字串的用法除外）
+
+路徑含 `order` 的檔案與 `composer.lock` 也會標為高風險，不限專案語言。
+
+**PHP 的限制**
+
+- **刪除整個測試檔不會觸發 `test/assertion-removed`。** 所有語言都一樣，只有檔案還在時才會比對 assertion 數量；測試檔改名也視同刪除。被刪除或改名的測試檔請人工確認。
+- 列在 `Degraded inspection` 的檔案（語法錯誤、巢狀過深或無法讀取）只檢查了一部分。這個標記不影響判斷結果，加上 `--strict` 也一樣。
+
 ## 它是什麼
 
 AI coding agent 一次改動數十個檔案時，逐行審 PR 很花時間，而且直接問 agent「確定沒問題嗎」通常抓不到被 skip 的測試、靜默吞掉的錯誤或範圍外重構。
