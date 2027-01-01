@@ -18,7 +18,7 @@ This is [ruby7677/reviewgate](https://github.com/ruby7677/reviewgate), a fork of
 
 - `test/skipped` — `markTestSkipped(`, `markTestIncomplete(`, and `@group` / `#[Group]` names that are commonly excluded (`skip`, `slow`, `flaky`, ...)
 - `test/assertion-removed` — in test files only: calls named like `assert*` / `check*` / `verify*` / `expect*`, plus hand-written `if (...) throw` / `exit(1)` failures
-- `lint/suppression` — the `@` operator, `phpcs:ignore`, `phpcs:disable`, `phpstan-ignore`, `@psalm-suppress`
+- `lint/suppression` — the `@` operator (except `@unlink` / `@rmdir` in test files), `phpcs:ignore`, `phpcs:disable`, `phpstan-ignore`, `@psalm-suppress`
 - `err/swallowed` — `catch` blocks that are empty, comment-only, or only return `false` / `null`
 - `stub/unimplemented` — functions that only throw "not implemented", plus leftover `die` anywhere and `exit` inside functions (test files, `tools/`, and files that check `PHP_SAPI` are exempt)
 - `debug/leftover` — `var_dump(`, `print_r(` (unless it returns a string)

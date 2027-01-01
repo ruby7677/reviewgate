@@ -18,7 +18,7 @@
 
 - `test/skipped`：`markTestSkipped(`、`markTestIncomplete(`，以及常被排除的 `@group` / `#[Group]` 名稱（`skip`、`slow`、`flaky` 等）
 - `test/assertion-removed`：只看測試檔，計算名稱類似 `assert*` / `check*` / `verify*` / `expect*` 的呼叫，以及自寫的 `if (...) throw`、`exit(1)` 失敗判斷
-- `lint/suppression`：`@` 運算子、`phpcs:ignore`、`phpcs:disable`、`phpstan-ignore`、`@psalm-suppress`
+- `lint/suppression`：`@` 運算子（測試檔中的 `@unlink`、`@rmdir` 除外）、`phpcs:ignore`、`phpcs:disable`、`phpstan-ignore`、`@psalm-suppress`
 - `err/swallowed`：空的、只有註解，或只回傳 `false` / `null` 的 `catch` 區塊
 - `stub/unimplemented`：只拋出「not implemented」的函式、任何位置殘留的 `die`，以及函式內的 `exit`（測試檔、`tools/` 與有檢查 `PHP_SAPI` 的檔案除外）
 - `debug/leftover`：`var_dump(`、`print_r(`（回傳字串的用法除外）

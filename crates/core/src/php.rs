@@ -155,9 +155,11 @@ pub fn is_swallowing_catch(node: Node<'_>, src: &[u8], in_test: bool) -> bool {
 pub fn collect_hits(root: Node<'_>, path: &str, src: &[u8], code_only: &str) -> Vec<PhpHit> {
     let in_tools = path.split('/').rev().skip(1).any(|dir| dir == "tools");
     let is_cli_aware = code_only.contains("PHP_SAPI") || code_only.contains("php_sapi_name");
+    let in_test = is_test_path(path);
     let ctx = Ctx {
         src,
-        report_exits: !in_tools && !is_cli_aware && !is_test_path(path),
+        in_test,
+        report_exits: !in_tools && !is_cli_aware && !in_test,
     };
     let mut hits = Vec::new();
     walk(root, &ctx, ExitScope::TopLevel, &mut hits);
@@ -166,6 +168,7 @@ pub fn collect_hits(root: Node<'_>, path: &str, src: &[u8], code_only: &str) -> 
 
 struct Ctx<'a> {
     src: &'a [u8],
+    in_test: bool,
     report_exits: bool,
 }
 
@@ -205,7 +208,7 @@ fn walk(node: Node<'_>, ctx: &Ctx<'_>, scope: ExitScope, hits: &mut Vec<PhpHit>)
                 );
             }
         }
-        "error_suppression_expression" => push(
+        "error_suppression_expression" if !(ctx.in_test && is_file_cleanup(node, ctx.src)) => push(
             "lint/suppression",
             Severity::Warning,
             line_of(node),
@@ -302,6 +305,14 @@ fn stub_throw_line(function: Node<'_>, src: &[u8]) -> Option<usize> {
         .iter()
         .any(|marker| t.contains(marker));
     is_stub.then(|| line_of(*only))
+}
+
+/// `@unlink(...)` / `@rmdir(...)`: routine temp-file cleanup, exempt in test files.
+fn is_file_cleanup(suppression: Node<'_>, src: &[u8]) -> bool {
+    suppression
+        .named_child(0)
+        .and_then(|operand| callee(operand, src))
+        .is_some_and(|name| matches!(name.to_ascii_lowercase().as_str(), "unlink" | "rmdir"))
 }
 
 /// `print_r($x, true)` returns a string instead of printing, so it is not debug output.
@@ -410,6 +421,26 @@ mod tests {
             at("lint/suppression", 2)
         );
         assert!(hits(p, "/** @param int $a */\n$x = 'a@b.com';\n", None).is_empty());
+    }
+
+    #[test]
+    fn suppressed_cleanup_is_exempt_only_in_tests() {
+        let t = "tests/a-test.php";
+        for body in ["@unlink($f);\n", "@rmdir($d);\n", "@\\unlink($f);\n"] {
+            assert!(hits(t, body, None).is_empty(), "{body}");
+            assert_eq!(
+                hits("api/a.php", body, None),
+                at("lint/suppression", 2),
+                "{body}"
+            );
+        }
+        for body in [
+            "@fopen($f, 'r');\n",
+            "@$a['k'];\n",
+            "@fclose(unlink($f));\n",
+        ] {
+            assert_eq!(hits(t, body, None), at("lint/suppression", 2), "{body}");
+        }
     }
 
     #[test]
