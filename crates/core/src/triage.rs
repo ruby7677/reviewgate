@@ -45,6 +45,7 @@ const DEFAULT_HIGH_RISK_GLOBS: &[&str] = &[
     "**/*payment*",
     "**/*billing*",
     "**/*checkout*",
+    "**/*order*",
     "**/*security*",
     "**/*migration*",
     "**/*migrations/**",
@@ -63,6 +64,7 @@ const DEFAULT_HIGH_RISK_GLOBS: &[&str] = &[
     "**/Cargo.lock",
     "**/uv.lock",
     "**/poetry.lock",
+    "**/composer.lock",
     ".github/workflows/**",
     "**/.env*",
 ];
@@ -229,6 +231,39 @@ mod tests {
             by_path("android/app/src/main/BillingClient.kt"),
             Some((Scope::OutOfScope, Risk::High))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn classifies_flat_php_project_paths() -> Result<(), TriageError> {
+        let cases = [
+            (".env", Scope::OutOfScope, Risk::High),
+            ("api/config/.env.example", Scope::InScope, Risk::High),
+            ("composer.lock", Scope::OutOfScope, Risk::High),
+            ("order_query.php", Scope::OutOfScope, Risk::High),
+            ("api/OrderService.php", Scope::InScope, Risk::High),
+            ("api/payment.php", Scope::InScope, Risk::High),
+            ("checkout.php", Scope::OutOfScope, Risk::High),
+            ("api/store_sync.php", Scope::InScope, Risk::Medium),
+            ("index.php", Scope::OutOfScope, Risk::Medium),
+            ("composer.json", Scope::OutOfScope, Risk::Medium),
+            ("tests/run.php", Scope::Adjacent, Risk::Low),
+            // Sensitive names win over the low-risk `tests/**` pattern.
+            ("tests/catalog-order-test.php", Scope::Adjacent, Risk::High),
+        ];
+        let files: Vec<FileDiff> = cases.iter().map(|(path, _, _)| file(path)).collect();
+        let scope_cfg = ScopeConfig {
+            include: vec!["api/**".to_string()],
+            adjacent: vec!["tests/**".to_string()],
+        };
+        let triaged = triage_files(&files, &scope_cfg, &RiskConfig::default())?;
+        for (path, scope, risk) in cases {
+            let actual = triaged
+                .iter()
+                .find(|t| t.path == path)
+                .map(|t| (t.scope, t.risk));
+            assert_eq!(actual, Some((scope, risk)), "{path}");
+        }
         Ok(())
     }
 }

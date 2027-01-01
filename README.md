@@ -8,6 +8,28 @@ A deterministic, zero-LLM **anti-divergence review gate** CLI written in Rust fo
 
 ---
 
+## About This Fork
+
+This is [ruby7677/reviewgate](https://github.com/ruby7677/reviewgate), a fork of [CypressKuo/reviewgate](https://github.com/CypressKuo/reviewgate) that adds PHP support. Shortcut rules for the original five languages are unchanged. Licensed under [MIT](LICENSE).
+
+**Build from source to get PHP support** (`cargo install --path crates/cli`). The release binaries and the GitHub Action referenced below come from the upstream project and do not include it.
+
+**PHP rules (`.php`)**
+
+- `test/skipped` — `markTestSkipped(`, `markTestIncomplete(`, and `@group` / `#[Group]` names that are commonly excluded (`skip`, `slow`, `flaky`, ...)
+- `test/assertion-removed` — in test files only: calls named like `assert*` / `check*` / `verify*` / `expect*`, plus hand-written `if (...) throw` / `exit(1)` failures
+- `lint/suppression` — the `@` operator (except `@unlink` / `@rmdir` in test files), `phpcs:ignore`, `phpcs:disable`, `phpstan-ignore`, `@psalm-suppress`
+- `err/swallowed` — `catch` blocks that are empty, comment-only, or only return `false` / `null`
+- `stub/unimplemented` — functions that only throw "not implemented", plus leftover `die` anywhere and `exit` inside functions (test files, `tools/`, and files that check `PHP_SAPI` are exempt)
+- `debug/leftover` — `var_dump(`, `print_r(` (unless it returns a string)
+
+Paths containing `order` and `composer.lock` are also marked high-risk, for projects in any language.
+
+**PHP limitations**
+
+- **Deleting an entire test file does not trigger `test/assertion-removed`.** Assertion counts are only compared for files that still exist, in every language. Renaming a test file counts as deleting it. Check deleted and renamed test files by hand.
+- Files listed under `Degraded inspection` (syntax errors, very deep nesting, unreadable source) were only partly checked. The marker does not change the verdict, even with `--strict`.
+
 ## What It Is
 
 When AI coding agents touch dozens of files in a PR, reviewing everything line by line is slow and error-prone—and asking the agent "are you sure?" rarely catches skipped tests, swallowed errors, or scope drift.

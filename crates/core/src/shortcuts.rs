@@ -37,6 +37,7 @@ pub enum Language {
     TypeScript,
     Python,
     Rust,
+    Php,
     Other,
 }
 
@@ -58,6 +59,8 @@ pub fn detect_language(path: &str) -> Language {
         Language::Python
     } else if lower.ends_with(".rs") {
         Language::Rust
+    } else if lower.ends_with(".php") {
+        Language::Php
     } else {
         Language::Other
     }
@@ -95,6 +98,23 @@ pub fn scan_shortcuts(
     scan_shortcuts_with_masks(files, cfg, |_, _| None)
 }
 
+pub(crate) fn build_ignore_set(cfg: &ShortcutsConfig) -> Result<GlobSet, ShortcutError> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in &cfg.ignore_paths {
+        let glob = Glob::new(pattern).map_err(|source| ShortcutError::InvalidGlob {
+            pattern: pattern.clone(),
+            source,
+        })?;
+        builder.add(glob);
+    }
+    builder
+        .build()
+        .map_err(|source| ShortcutError::InvalidGlob {
+            pattern: "<combined>".to_string(),
+            source,
+        })
+}
+
 pub fn scan_shortcuts_with_masks<'a, F>(
     files: &'a [FileDiff],
     cfg: &ShortcutsConfig,
@@ -107,20 +127,7 @@ where
         return Ok(Vec::new());
     }
 
-    let mut builder = GlobSetBuilder::new();
-    for pattern in &cfg.ignore_paths {
-        let glob = Glob::new(pattern).map_err(|source| ShortcutError::InvalidGlob {
-            pattern: pattern.clone(),
-            source,
-        })?;
-        builder.add(glob);
-    }
-    let ignore_set: GlobSet = builder
-        .build()
-        .map_err(|source| ShortcutError::InvalidGlob {
-            pattern: "<combined>".to_string(),
-            source,
-        })?;
+    let ignore_set = build_ignore_set(cfg)?;
 
     let mut findings = Vec::new();
 
@@ -201,16 +208,26 @@ where
             }
 
             // 5. Unimplemented stubs (code_only; TS `new Error("Not implemented")` handled by AST when on disk)
-            let stub_target = if masks.is_none() && lang == Language::TypeScript {
-                raw_trimmed
-            } else {
-                code_trimmed
-            };
+            let stub_target =
+                if masks.is_none() && matches!(lang, Language::TypeScript | Language::Php) {
+                    raw_trimmed
+                } else {
+                    code_trimmed
+                };
             if is_stub_added(lang, stub_target) {
                 push(
                     "stub/unimplemented",
                     Severity::Warning,
                     "Unimplemented stub or fatalError placeholder added",
+                );
+            }
+
+            // 6. PHP debug output (fallback only; `php.rs` covers it when the AST is available)
+            if masks.is_none() && is_php_debug_output(lang, code_trimmed) {
+                push(
+                    "debug/leftover",
+                    Severity::Warning,
+                    "Debug output (var_dump/print_r) added",
                 );
             }
         }
@@ -237,6 +254,8 @@ fn is_skipped_test(lang: Language, t: &str) -> bool {
                 || t.contains("pytest.skip(")
         }
         Language::Rust => t.contains("#[ignore"),
+        // `@group` / `#[Group]` exclusions need the AST; see `php.rs`.
+        Language::Php => t.contains("markTestSkipped(") || t.contains("markTestIncomplete("),
         Language::Other => false,
     }
 }
@@ -253,6 +272,13 @@ fn is_lint_suppression(lang: Language, t: &str) -> bool {
         }
         Language::Python => t.contains("# noqa") || t.contains("# type: ignore"),
         Language::Rust => t.contains("#[allow(") || t.contains("#![allow("),
+        // The `@` operator needs the AST; see `php.rs`.
+        Language::Php => {
+            t.contains("phpcs:ignore")
+                || t.contains("phpcs:disable")
+                || t.contains("phpstan-ignore")
+                || t.contains("@psalm-suppress")
+        }
         Language::Other => false,
     }
 }
@@ -265,7 +291,7 @@ fn is_type_escape(lang: Language, t: &str) -> bool {
         Language::Swift => t.contains(" as! ") || t.contains("try! "),
         Language::Kotlin => t.contains("!!"),
         Language::TypeScript => t.contains(" as any") || t.contains(": any"),
-        Language::Python | Language::Rust | Language::Other => false,
+        Language::Python | Language::Rust | Language::Php | Language::Other => false,
     }
 }
 
@@ -293,6 +319,12 @@ fn is_swallowed_error(lang: Language, t: &str, prev: Option<&str>) -> bool {
             false
         }
         Language::Rust => false,
+        Language::Php => {
+            let compact: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+            compact
+                .split_once("catch(")
+                .is_some_and(|(_, rest)| rest.contains("){}"))
+        }
         Language::Other => false,
     }
 }
@@ -310,8 +342,19 @@ fn is_stub_added(lang: Language, t: &str) -> bool {
         }
         Language::Python => t.contains("raise NotImplementedError"),
         Language::Rust => t.contains("todo!(") || t.contains("unimplemented!("),
+        // Only matches in the no-AST fallback, where strings are not blanked.
+        Language::Php => {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("throw new") && lower.contains("not implemented")
+        }
         Language::Other => false,
     }
+}
+
+fn is_php_debug_output(lang: Language, t: &str) -> bool {
+    lang == Language::Php
+        && !is_comment(lang, t)
+        && (t.contains("var_dump(") || (t.contains("print_r(") && !t.contains("true)")))
 }
 
 fn is_comment(lang: Language, t: &str) -> bool {
@@ -319,6 +362,13 @@ fn is_comment(lang: Language, t: &str) -> bool {
         Language::Python => t.starts_with('#'),
         Language::Swift | Language::Kotlin | Language::TypeScript | Language::Rust => {
             t.starts_with("//") || t.starts_with("/*") || t.starts_with('*')
+        }
+        // `#[` opens a PHP 8 attribute, not a comment.
+        Language::Php => {
+            t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('*')
+                || (t.starts_with('#') && !t.starts_with("#["))
         }
         Language::Other => false,
     }
@@ -448,6 +498,54 @@ mod tests {
         assert_eq!(findings.len(), 2);
         assert_eq!(findings[0].line, 2);
         assert_eq!(findings[1].line, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn detects_php_files_and_distinguishes_comments_from_attributes() {
+        assert_eq!(detect_language("api/order.php"), Language::Php);
+        assert_eq!(detect_language("API/ORDER.PHP"), Language::Php);
+        assert_eq!(detect_language("api/order.phpt"), Language::Other);
+        assert!(is_comment(Language::Php, "# note"));
+        assert!(is_comment(Language::Php, "// note"));
+        assert!(!is_comment(Language::Php, "#[Group('slow')]"));
+    }
+
+    #[test]
+    fn php_line_rules_trigger_without_an_ast() -> Result<(), ShortcutError> {
+        let positive = [
+            ("$this->markTestSkipped('flaky');", "test/skipped"),
+            ("$x = 1; // phpcs:ignore", "lint/suppression"),
+            ("// @phpstan-ignore-next-line", "lint/suppression"),
+            ("/** @psalm-suppress MixedAssignment */", "lint/suppression"),
+            ("try { a(); } catch (\\Throwable $e) {}", "err/swallowed"),
+            (
+                "throw new Exception('Not implemented');",
+                "stub/unimplemented",
+            ),
+            ("var_dump($order);", "debug/leftover"),
+        ];
+        for (line, rule) in positive {
+            let found = scan_shortcuts(
+                &[make_diff("api/a.php", &[line])],
+                &ShortcutsConfig::default(),
+            )?;
+            assert_eq!(found.len(), 1, "{line}");
+            assert_eq!(found[0].rule_id, rule, "{line}");
+        }
+
+        let negative = [
+            "$this->assertSame(1, $x);",
+            "// ordinary comment",
+            "try { a(); } catch (Throwable $e) { error_log($e); }",
+            "throw new Exception('Invalid order');",
+            "$s = print_r($order, true);",
+        ];
+        let found = scan_shortcuts(
+            &[make_diff("api/a.php", &negative)],
+            &ShortcutsConfig::default(),
+        )?;
+        assert!(found.is_empty(), "{found:?}");
         Ok(())
     }
 }

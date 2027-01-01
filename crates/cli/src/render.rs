@@ -91,6 +91,16 @@ pub fn render_terminal(report: &GateReport, show_all: bool) -> String {
         }
     }
 
+    if !report.degraded.is_empty() {
+        out.push_str(&format!(
+            "\nDegraded inspection ({}) - AST checks incomplete, review manually\n",
+            report.degraded.len()
+        ));
+        for d in &report.degraded {
+            out.push_str(&format!("  [DEGR] {}  {}\n", d.path, d.reason));
+        }
+    }
+
     if !report.check_results.is_empty() {
         out.push_str("\nAdapter lint checks\n");
         for check in &report.check_results {
@@ -204,6 +214,13 @@ pub fn render_agent(report: &GateReport) -> String {
         }
     }
 
+    if !report.degraded.is_empty() {
+        out.push_str("DEGRADED (AST checks incomplete, 0 findings is not a clean pass):\n");
+        for d in &report.degraded {
+            out.push_str(&format!("- {}: {}\n", d.path, d.reason));
+        }
+    }
+
     for check in report
         .check_results
         .iter()
@@ -262,6 +279,14 @@ pub fn render_markdown(report: &GateReport) -> String {
                 "- `{}:{}` **`{}`** — {} (`{}`)\n",
                 f.path, f.line, f.rule_id, f.message, f.snippet
             ));
+        }
+        out.push('\n');
+    }
+
+    if !report.degraded.is_empty() {
+        out.push_str("#### Degraded inspection\n\n");
+        for d in &report.degraded {
+            out.push_str(&format!("- `{}` — {}\n", d.path, d.reason));
         }
         out.push('\n');
     }

@@ -13,7 +13,7 @@ use std::process::ExitCode;
 #[command(
     name = "reviewgate",
     version,
-    about = "Anti-divergence review gate CLI for AI coding agents across iOS, Android, TS/JS, Python, and Rust"
+    about = "Anti-divergence review gate CLI for AI coding agents across iOS, Android, TS/JS, Python, Rust, and PHP"
 )]
 struct Cli {
     /// Repository root directory

@@ -1,4 +1,5 @@
 use crate::config::ShortcutsConfig;
+use crate::php;
 use crate::shortcuts::{Finding, Language, Severity, detect_language, is_allowed_with_reason};
 use std::collections::{BTreeMap, BTreeSet};
 use tree_sitter::{Node, Parser};
@@ -11,7 +12,13 @@ pub struct AstInspection {
     pub no_strings: String,
     /// AST-derived findings (multi-line empty catches, TS stub throws, assertion drops).
     pub findings: Vec<Finding>,
+    /// Why AST results may be incomplete (PHP only); `None` when inspection was complete.
+    pub degraded: Option<String>,
 }
+
+/// AST walks are recursive, so deeper PHP trees fall back to line rules instead of
+/// risking a stack overflow (which aborts the process and cannot be caught).
+pub const MAX_PHP_AST_DEPTH: usize = 1000;
 
 fn grammar_for(lang: Language, path: &str) -> Option<tree_sitter::Language> {
     match lang {
@@ -27,6 +34,8 @@ fn grammar_for(lang: Language, path: &str) -> Option<tree_sitter::Language> {
         }
         Language::Python => Some(tree_sitter_python::LANGUAGE.into()),
         Language::Rust => Some(tree_sitter_rust::LANGUAGE.into()),
+        // LANGUAGE_PHP (not LANGUAGE_PHP_ONLY) also parses HTML mixed with `<?php` blocks.
+        Language::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
         Language::Other => None,
     }
 }
@@ -35,7 +44,32 @@ fn parse(lang: Language, path: &str, source: &str) -> Option<tree_sitter::Tree> 
     let grammar = grammar_for(lang, path)?;
     let mut parser = Parser::new();
     parser.set_language(&grammar).ok()?;
-    parser.parse(source, None)
+    let tree = parser.parse(source, None)?;
+    if lang == Language::Php && exceeds_depth(&tree, MAX_PHP_AST_DEPTH) {
+        return None;
+    }
+    Some(tree)
+}
+
+/// Iterative depth check, safe on arbitrarily deep trees.
+fn exceeds_depth(tree: &tree_sitter::Tree, limit: usize) -> bool {
+    let mut cursor = tree.walk();
+    let mut depth = 0usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
 }
 
 /// Inspect a file's AST in a single parse pass, returning masked text views and AST findings.
@@ -55,9 +89,39 @@ pub fn inspect_source(
 
     let mut code_only = after_source.as_bytes().to_vec();
     let mut no_strings = after_source.as_bytes().to_vec();
-    mask_node(after_tree.root_node(), &mut code_only, &mut no_strings);
+    mask_node(
+        after_tree.root_node(),
+        lang,
+        &mut code_only,
+        &mut no_strings,
+    );
     let code_only_str = String::from_utf8(code_only).ok()?;
     let no_strings_str = String::from_utf8(no_strings).ok()?;
+
+    let wants_before = cfg.enabled
+        && !cfg
+            .ignore_rules
+            .iter()
+            .any(|r| r == "test/assertion-removed");
+    let before_source = before_source.filter(|_| wants_before);
+    let before_tree = before_source.and_then(|src| parse(lang, path, src));
+
+    let degraded = if lang != Language::Php {
+        None
+    } else if after_tree.root_node().has_error() {
+        Some("syntax error in file; AST findings may be incomplete".to_string())
+    } else if before_source.is_some()
+        && before_tree
+            .as_ref()
+            .is_none_or(|t| t.root_node().has_error())
+    {
+        Some(
+            "base revision did not parse cleanly; assertion comparison may be incomplete"
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
     let mut findings = Vec::new();
     if cfg.enabled {
@@ -66,17 +130,29 @@ pub fn inspect_source(
             path,
             after_tree.root_node(),
             after_source,
-            before_source,
+            before_source.zip(before_tree.as_ref()),
             added_lines,
             cfg,
             &mut findings,
         );
+        if lang == Language::Php {
+            collect_php_findings(
+                path,
+                after_tree.root_node(),
+                after_source,
+                &code_only_str,
+                added_lines,
+                cfg,
+                &mut findings,
+            );
+        }
     }
 
     Some(AstInspection {
         code_only: code_only_str,
         no_strings: no_strings_str,
         findings,
+        degraded,
     })
 }
 
@@ -94,13 +170,46 @@ pub fn analyze_source(
         .unwrap_or_default()
 }
 
+fn collect_php_findings(
+    path: &str,
+    root: Node<'_>,
+    source: &str,
+    code_only: &str,
+    added_lines: &BTreeSet<usize>,
+    cfg: &ShortcutsConfig,
+    findings: &mut Vec<Finding>,
+) {
+    let source_lines: Vec<&str> = source.lines().collect();
+    for hit in php::collect_hits(root, path, source.as_bytes(), code_only) {
+        let idx = hit.line.saturating_sub(1);
+        let current_line = source_lines.get(idx).copied().unwrap_or("");
+        let prev_line = idx
+            .checked_sub(1)
+            .and_then(|i| source_lines.get(i).copied());
+        if cfg.ignore_rules.iter().any(|r| r == hit.rule_id)
+            || !(added_lines.is_empty() || added_lines.contains(&hit.line))
+            || is_allowed_with_reason(Language::Php, hit.rule_id, current_line, prev_line)
+        {
+            continue;
+        }
+        findings.push(Finding {
+            rule_id: hit.rule_id.to_string(),
+            severity: hit.severity,
+            path: path.to_string(),
+            line: hit.line,
+            snippet: current_line.trim().chars().take(120).collect(),
+            message: hit.message.to_string(),
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_ast_findings(
     lang: Language,
     path: &str,
     after_root: Node<'_>,
     after_source: &str,
-    before_source: Option<&str>,
+    before: Option<(&str, &tree_sitter::Tree)>,
     added_lines: &BTreeSet<usize>,
     cfg: &ShortcutsConfig,
     findings: &mut Vec<Finding>,
@@ -112,6 +221,10 @@ fn collect_ast_findings(
     if !is_ignored("err/swallowed") {
         let mut catch_nodes = Vec::new();
         collect_empty_catches(after_root, lang, after_source.as_bytes(), &mut catch_nodes);
+        if lang == Language::Php {
+            let in_test = php::is_test_path(path);
+            catch_nodes.retain(|n| php::is_swallowing_catch(*n, after_source.as_bytes(), in_test));
+        }
 
         for node in catch_nodes {
             let start_line = node.start_position().row + 1;
@@ -140,7 +253,12 @@ fn collect_ast_findings(
                 path: path.to_string(),
                 line: start_line,
                 snippet,
-                message: "Empty or comment-only catch/except block swallows errors".to_string(),
+                message: if lang == Language::Php {
+                    "Catch block is empty or only returns false/null without logging"
+                } else {
+                    "Empty or comment-only catch/except block swallows errors"
+                }
+                .to_string(),
             });
         }
     }
@@ -182,8 +300,8 @@ fn collect_ast_findings(
 
     // 3. Before vs. After assertion count regression (per-function first, file-level fallback)
     if !is_ignored("test/assertion-removed")
-        && let Some(before_src) = before_source
-        && let Some(before_tree) = parse(lang, path, before_src)
+        && (lang != Language::Php || php::is_test_path(path))
+        && let Some((before_src, before_tree)) = before
     {
         let before_stats =
             collect_assertion_stats(before_tree.root_node(), lang, before_src.as_bytes());
@@ -252,6 +370,11 @@ fn collect_ast_findings(
     }
 }
 
+/// PHP kinds blanked like strings; `text` is inline HTML outside `<?php ... ?>`.
+fn is_php_string_kind(kind: &str) -> bool {
+    matches!(kind, "encapsed_string" | "heredoc" | "nowdoc" | "text")
+}
+
 fn is_string_kind(kind: &str) -> bool {
     matches!(
         kind,
@@ -274,13 +397,13 @@ fn blank_range(buf: &mut [u8], start: usize, end: usize) {
     }
 }
 
-fn mask_node(node: Node<'_>, code_only: &mut [u8], no_strings: &mut [u8]) {
+fn mask_node(node: Node<'_>, lang: Language, code_only: &mut [u8], no_strings: &mut [u8]) {
     let kind = node.kind();
     if kind.contains("comment") {
         blank_range(code_only, node.start_byte(), node.end_byte());
         return;
     }
-    if is_string_kind(kind) {
+    if is_string_kind(kind) || (lang == Language::Php && is_php_string_kind(kind)) {
         blank_range(code_only, node.start_byte(), node.end_byte());
         blank_range(no_strings, node.start_byte(), node.end_byte());
         return;
@@ -288,7 +411,7 @@ fn mask_node(node: Node<'_>, code_only: &mut [u8], no_strings: &mut [u8]) {
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        mask_node(child, code_only, no_strings);
+        mask_node(child, lang, code_only, no_strings);
     }
 }
 
@@ -344,6 +467,12 @@ fn collect_empty_catches<'a>(node: Node<'a>, lang: Language, src: &[u8], out: &m
                 && let Some(block) = find_child_by_kind(node, "block")
                 && is_python_block_empty_or_pass(block, src)
             {
+                out.push(node);
+            }
+        }
+        // Every catch is a candidate; `php::is_swallowing_catch` decides, as it needs the path.
+        Language::Php => {
+            if kind == "catch_clause" {
                 out.push(node);
             }
         }
@@ -432,6 +561,10 @@ fn enclosing_fn_name(node: Node<'_>, lang: Language, src: &[u8]) -> Option<Strin
     let kind = node.kind();
     match lang {
         Language::Rust if kind == "function_item" => node
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(src).ok())
+            .map(str::to_string),
+        Language::Php if matches!(kind, "function_definition" | "method_declaration") => node
             .child_by_field_name("name")
             .and_then(|n| n.utf8_text(src).ok())
             .map(str::to_string),
@@ -563,6 +696,7 @@ fn is_assertion_node(node: Node<'_>, lang: Language, src: &[u8]) -> bool {
                 false
             }
         }
+        Language::Php => php::is_assertion(node, src),
         Language::Other => false,
     }
 }
@@ -833,5 +967,51 @@ fn adds() {
         assert!(!code_lines[2].contains("#[allow("));
         assert!(!no_str_lines[0].contains("#[ignore]"));
         assert!(no_str_lines[2].contains("#[allow("));
+    }
+
+    fn inspect_php(after: &str, before: Option<&str>) -> Option<AstInspection> {
+        inspect_source(
+            "api/order.php",
+            after,
+            before,
+            &BTreeSet::new(),
+            &ShortcutsConfig::default(),
+        )
+    }
+
+    fn nested_php(depth: usize) -> String {
+        format!("<?php\n$a = {}1{};\n", "(".repeat(depth), ")".repeat(depth))
+    }
+
+    #[test]
+    fn masks_php_strings_comments_heredoc_and_inline_html() {
+        let src = "<b>exit;</b>\n<?php\n$a = 'exit;';\n$b = \"exit; $a\";\n$c = <<<TXT\nexit;\nTXT;\n// exit;\nexit;\n";
+        let Some(res) = inspect_php(src, None) else {
+            panic!("expected PHP source to parse");
+        };
+        assert_eq!(res.degraded, None);
+        assert_eq!(res.code_only.matches("exit;").count(), 1);
+        assert_eq!(res.code_only.lines().nth(8), Some("exit;"));
+        assert_eq!(res.no_strings.matches("exit;").count(), 2);
+        assert_eq!(res.code_only.lines().count(), src.lines().count());
+    }
+
+    #[test]
+    fn php_syntax_errors_are_marked_degraded_but_still_inspected() {
+        let Some(res) = inspect_php("<?php\nfunction broken( {\n", None) else {
+            panic!("expected partial PHP AST");
+        };
+        assert!(res.degraded.is_some_and(|r| r.contains("syntax error")));
+    }
+
+    #[test]
+    fn php_depth_limit_fails_open_without_overflowing() {
+        assert!(inspect_php(&nested_php(MAX_PHP_AST_DEPTH - 50), None).is_some());
+        assert!(inspect_php(&nested_php(100_000), None).is_none());
+
+        let Some(res) = inspect_php("<?php\n$a = 1;\n", Some(&nested_php(100_000))) else {
+            panic!("expected current revision to parse");
+        };
+        assert!(res.degraded.is_some_and(|r| r.contains("base revision")));
     }
 }

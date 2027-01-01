@@ -5,9 +5,9 @@ use crate::diff::{
     DiffError, FileDiff, FileStatus, parse_unified_diff, read_diff_file, read_git_diff,
     read_git_show,
 };
-use crate::report::{GateReport, Verdict};
+use crate::report::{DegradedFile, GateReport, Verdict};
 use crate::shortcuts::{
-    Finding, Language, ShortcutError, detect_language, scan_shortcuts_with_masks,
+    Finding, Language, ShortcutError, build_ignore_set, detect_language, scan_shortcuts_with_masks,
 };
 use crate::state::{GateState, RoundRecord, StateError};
 use crate::triage::{Scope, TriageError, triage_files};
@@ -67,6 +67,7 @@ pub fn evaluate(
             findings: Vec::new(),
             adapters,
             check_results: Vec::new(),
+            degraded: Vec::new(),
         });
     }
 
@@ -86,6 +87,7 @@ pub fn evaluate(
             findings: Vec::new(),
             adapters,
             check_results: Vec::new(),
+            degraded: Vec::new(),
         });
     }
 
@@ -95,7 +97,7 @@ pub fn evaluate(
     }
 
     let files = triage_files(&diff.files, &scope_cfg, &config.risk)?;
-    let findings = collect_findings(
+    let (findings, degraded) = collect_findings(
         repo_root,
         &diff.files,
         base_ref,
@@ -180,6 +182,7 @@ pub fn evaluate(
         findings,
         adapters,
         check_results,
+        degraded,
     })
 }
 
@@ -190,15 +193,36 @@ fn collect_findings(
     staged: bool,
     from_diff_file: bool,
     cfg: &crate::config::ShortcutsConfig,
-) -> Result<Vec<Finding>, ShortcutError> {
+) -> Result<(Vec<Finding>, Vec<DegradedFile>), ShortcutError> {
     let mut ast_findings = Vec::new();
+    let mut degraded = Vec::new();
     let mut masks_by_file: std::collections::HashMap<String, (Vec<String>, Vec<String>)> =
         std::collections::HashMap::new();
 
+    let ignore_set = if cfg.enabled {
+        build_ignore_set(cfg)?
+    } else {
+        globset::GlobSet::empty()
+    };
+
     for file in files {
-        if file.status == FileStatus::Deleted || detect_language(&file.path) == Language::Other {
+        let lang = detect_language(&file.path);
+        if file.status == FileStatus::Deleted || lang == Language::Other {
             continue;
         }
+        // The line rules already skip `ignore_paths`. Applied to AST rules for PHP only, so
+        // results for the other languages stay unchanged.
+        if lang == Language::Php && ignore_set.is_match(&file.path) {
+            continue;
+        }
+        let mut mark_degraded = |reason: String| {
+            if cfg.enabled && lang == Language::Php {
+                degraded.push(DegradedFile {
+                    path: file.path.clone(),
+                    reason,
+                });
+            }
+        };
         let after_source = if staged && !from_diff_file {
             read_git_show(repo_root, ":0", &file.path)
                 .or_else(|| std::fs::read_to_string(repo_root.join(&file.path)).ok())
@@ -206,6 +230,7 @@ fn collect_findings(
             std::fs::read_to_string(repo_root.join(&file.path)).ok()
         };
         let Some(after_source) = after_source else {
+            mark_degraded("source not readable as UTF-8 text; line rules only".to_string());
             continue;
         };
 
@@ -233,6 +258,14 @@ fn collect_findings(
                 ),
             );
             ast_findings.extend(inspection.findings);
+            if let Some(reason) = inspection.degraded {
+                mark_degraded(reason);
+            }
+        } else {
+            mark_degraded(format!(
+                "AST unavailable (nesting over {} levels or parser failure); line rules only",
+                ast::MAX_PHP_AST_DEPTH
+            ));
         }
     }
 
@@ -250,7 +283,7 @@ fn collect_findings(
     findings.retain(|f| seen.insert((f.path.clone(), f.line, f.rule_id.clone())));
     findings.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.line.cmp(&b.line)));
 
-    Ok(findings)
+    Ok((findings, degraded))
 }
 
 fn short_hash(hash: &str) -> &str {
@@ -343,6 +376,45 @@ index 333..444 100644
         )?;
         assert_eq!(r3.verdict, Verdict::HumanHandoff);
         assert_eq!(r3.round, 3);
+        Ok(())
+    }
+
+    #[test]
+    fn php_ast_rules_honor_ignore_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut diff = String::new();
+        for dir in ["api", "legacy"] {
+            std::fs::create_dir(tmp.path().join(dir))?;
+            // `@` is an AST-only rule; the second file also has a syntax error (degraded).
+            for (name, source) in [
+                ("a.php", "<?php\n@unlink($f);\n"),
+                ("b.php", "<?php\nfunction b( {\n"),
+            ] {
+                std::fs::write(tmp.path().join(dir).join(name), source)?;
+                let added: String = source.lines().map(|l| format!("+{l}\n")).collect();
+                diff.push_str(&format!(
+                    "diff --git a/{dir}/{name} b/{dir}/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{dir}/{name}\n@@ -0,0 +1,2 @@\n{added}"
+                ));
+            }
+        }
+        let diff_file = tmp.path().join("pr.diff");
+        std::fs::write(&diff_file, diff)?;
+        let mut config = Config::default();
+        config.shortcuts.ignore_paths = vec!["legacy/**".to_string()];
+
+        let report = evaluate(
+            tmp.path(),
+            &config,
+            &EvaluateOptions {
+                diff_file: Some(diff_file),
+                ..EvaluateOptions::default()
+            },
+        )?;
+        let found: Vec<&str> = report.findings.iter().map(|f| f.path.as_str()).collect();
+        let degraded: Vec<&str> = report.degraded.iter().map(|d| d.path.as_str()).collect();
+        assert_eq!(found, ["api/a.php"]);
+        assert_eq!(degraded, ["api/b.php"]);
+        assert_eq!(report.files.len(), 4);
         Ok(())
     }
 }

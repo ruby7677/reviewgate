@@ -41,6 +41,14 @@ pub struct CheckResult {
     pub output_tail: String,
 }
 
+/// A file whose AST inspection was unavailable or incomplete. Informational only:
+/// it never affects the verdict, even under `--strict`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DegradedFile {
+    pub path: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateReport {
     pub verdict: Verdict,
@@ -54,6 +62,8 @@ pub struct GateReport {
     pub findings: Vec<Finding>,
     pub adapters: Vec<EcosystemAdapter>,
     pub check_results: Vec<CheckResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<DegradedFile>,
 }
 
 impl GateReport {
